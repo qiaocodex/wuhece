@@ -9,7 +9,7 @@ import '../../services/dates.dart';
 import '../../services/file_io.dart' as file_io;
 import '../../services/format.dart';
 import '../../services/glm_chat.dart';
-import '../../services/id.dart';
+import '../../services/item_import.dart';
 import '../../services/sync/sync_backend.dart';
 import '../../services/sync/sync_service.dart';
 import '../../store/app_store.dart';
@@ -17,6 +17,7 @@ import '../theme.dart';
 import '../widgets.dart';
 import 'backup_page.dart';
 import 'category_form.dart';
+import 'import_tables_dialog.dart';
 import 'tags_page.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -117,14 +118,14 @@ class SettingsPage extends StatelessWidget {
             ),
           ),
           SettingRow(
-            title: '从 CSV 批量导入',
+            title: '导入物品表格',
             desc: canPick
-                ? '支持与本应用导出口径一致的表格，导入时只新增、不覆盖'
+                ? '支持 Excel（.xlsx）与 CSV：按「物品模板」或本应用导出的列名识别，导入时只新增、不覆盖'
                 : '手机端暂不支持文件导入，请使用 Web 或桌面端操作',
             action: OutlinedButton.icon(
-              onPressed: canPick ? () => _importCsv(context) : null,
+              onPressed: canPick ? () => _importItems(context) : null,
               icon: const Icon(Icons.upload_outlined, size: 14),
-              label: const Text('导入 CSV'),
+              label: const Text('选择文件'),
             ),
           ),
           SettingRow(
@@ -164,52 +165,59 @@ class SettingsPage extends StatelessWidget {
     if (ok && context.mounted) toast(context, 'CSV 已导出');
   }
 
-  Future<void> _importCsv(BuildContext context) async {
-    final content = await file_io.pickTextFileContent(
-      label: 'CSV 清单',
-      extensions: ['csv'],
-      mime: 'text/csv',
-    );
-    if (content == null || !context.mounted) return;
+  /// 导入物品表格（Excel / CSV）：选文件 → （多张表时）选表 → 确认 → 入库
+  Future<void> _importItems(BuildContext context) async {
+    final file_io.PickedBytes? picked;
     try {
-      final rows = parseCSV(content);
-      if (rows.length < 2) throw const FormatException('CSV 中没有可导入的数据');
-      final drafts = mapCsvRows(rows.first, rows.sublist(1));
-      if (drafts.isEmpty) throw const FormatException('没有解析到有效的物品，请检查「名称」列');
-      final ok = await confirmDialog(
-        context,
-        title: '导入 CSV',
-        message: '将新增 ${drafts.length} 件物品，不会覆盖现有数据。确定导入吗？',
-        confirmText: '导入',
-      );
-      if (!ok || !context.mounted) return;
-      final store = AppStore.instance;
-      final items = <Item>[];
-      final now = nowIso();
-      for (final d in drafts) {
-        items.add(Item(
-          id: uid('it'),
-          name: d.name,
-          categoryId: store.ensureCategory(d.categoryName) ?? 'cat-other',
-          spaceId: d.spaceId,
-          tags: d.tags,
-          quantity: d.quantity,
-          price: d.price,
-          purchaseDate: d.purchaseDate,
-          warrantyMonths: d.warrantyMonths,
-          status: d.status,
-          note: d.note,
-          disposedAt: d.disposedAt,
-          disposalPrice: d.disposalPrice,
-          createdAt: now,
-          updatedAt: now,
-        ));
-      }
-      final count = store.addItemsBulk(items);
-      toast(context, '已导入 $count 件物品');
-    } catch (err) {
-      toast(context, err is FormatException ? err.message : 'CSV 导入失败', error: true);
+      picked = await file_io.pickItemTableFile();
+    } catch (_) {
+      if (context.mounted) toast(context, '无法打开文件选择器', error: true);
+      return;
     }
+    if (picked == null || !context.mounted) return;
+
+    final List<ItemTable> tables;
+    try {
+      tables = readItemTables(picked.name, picked.bytes);
+    } on FormatException catch (err) {
+      if (context.mounted) toast(context, err.message, error: true);
+      return;
+    } catch (err) {
+      // 兜底：文件损坏等意料之外的读取失败，不能让界面没反应
+      if (context.mounted) toast(context, '读取文件失败，请换一个文件再试（$err）', error: true);
+      return;
+    }
+    if (!context.mounted) return;
+
+    var chosen = tables;
+    if (tables.length > 1) {
+      final names = await chooseImportTables(context, tables);
+      if (names == null || names.isEmpty || !context.mounted) return;
+      chosen = tables.where((t) => names.contains(t.name)).toList();
+    }
+    final drafts = draftItems(chosen);
+    if (drafts.isEmpty) {
+      toast(context, '没有解析到有效的物品，请检查「物品名称」列', error: true);
+      return;
+    }
+
+    final store = AppStore.instance;
+    final existingNames = store.items.map((it) => it.name).toSet();
+    final duplicated = drafts.where((d) => existingNames.contains(d.name)).length;
+    // 需要暂未购入之类的表会把物品记为待购，先跟用户说清楚
+    final wishCount = drafts.where((d) => d.status == 'wishlist').length;
+    final ok = await confirmDialog(
+      context,
+      title: '导入物品',
+      message: '将新增 ${drafts.length} 件物品，不会覆盖现有数据。'
+          '${duplicated > 0 ? '\n\n注意：其中 $duplicated 件与现有物品同名，导入后会出现重复。' : ''}'
+          '${wishCount > 0 ? '\n\n其中 $wishCount 件来自「需要暂未购入」表，会记为待购（不计入资产）。' : ''}'
+          '\n\n确定导入吗？',
+      confirmText: '导入',
+    );
+    if (!ok || !context.mounted) return;
+    final count = store.addItemsBulk(buildItems(drafts, store));
+    toast(context, '已导入 $count 件物品');
   }
 
   Future<void> _resetSeed(BuildContext context) async {

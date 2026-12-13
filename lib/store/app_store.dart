@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/dates.dart';
 import '../services/id.dart';
+import 'recovery_store.dart';
 import 'seed_data.dart';
 
 /// 整理建议条目（由规则引擎自动生成）
@@ -44,6 +45,7 @@ class Suggestion {
 class AppStore extends ChangeNotifier {
   AppStore(this._prefs) {
     _instance = this;
+    _recovery = RecoveryStore.load(_prefs);
   }
 
   /// 全局单例（便于无 context 的服务层访问，如 CSV 导入）
@@ -66,10 +68,27 @@ class AppStore extends ChangeNotifier {
   /// 最近一次持久化失败的提示（UI 上以轻提示呈现）
   String? saveError;
 
-  /// 从本地存储载入；无有效数据时载入示例数据
+  /// 已写入的恢复备份（与本地存储里的一致，最新在前）
+  List<RecoveryBackup> _recovery = const [];
+
+  /// 读取失败的原数据：写进恢复备份之前一直留着，每次保存都会先重试
+  RecoveryBackup? _pendingRecovery;
+  Future<void>? _recoveryFlush;
+
+  /// 本次启动时读取失败过（界面据此提示一次）
+  bool _freshRecovery = false;
+
+  /// 从本地存储载入；读不出有效数据时载入示例数据。
+  ///
+  /// 读不出（解析失败或内容为空）时不会直接覆盖原数据：先把原始文本留存为恢复备份，
+  /// 备份写成功才让示例数据落盘；写不成则原数据原样留着，之后的每次保存都先重试备份
+  /// （见 [_save]）。
   void load() {
+    _recovery = RecoveryStore.load(_prefs);
     final raw = _prefs.getString(storageKey);
     if (raw != null && raw.isNotEmpty) {
+      // 读不出有效数据的原因（解析失败 / 内容为空），此时原数据要先留存
+      var problem = RecoveryBackup.reasonEmpty;
       try {
         final parsed = jsonDecode(raw) as Map<String, dynamic>;
         final loadedItems =
@@ -87,10 +106,22 @@ class AppStore extends ChangeNotifier {
         }
       } catch (err) {
         debugPrint('数据解析失败，使用示例数据：$err');
+        problem = RecoveryBackup.reasonParse;
       }
+      _useSeed(raw, problem);
+      return;
     }
     _replace(seedData());
     _save();
+    notifyListeners();
+  }
+
+  /// 原数据读不出来：留存为恢复备份，用示例数据顶上
+  void _useSeed(String raw, String reason) {
+    _pendingRecovery = RecoveryBackup(at: DateTime.now().toIso8601String(), reason: reason, raw: raw);
+    _freshRecovery = reason == RecoveryBackup.reasonParse;
+    _replace(seedData());
+    _save(); // 内部会先把恢复备份写成功，再落盘示例数据
     notifyListeners();
   }
 
@@ -161,6 +192,32 @@ class AppStore extends ChangeNotifier {
 
   Future<void> markWelcomeSeen() => _prefs.setBool(welcomeKey, true);
 
+  /* ------------------------- 恢复备份 ------------------------- */
+
+  /// 本次启动时本地数据读取失败、原数据已留存为恢复备份（界面据此提示一次）
+  bool get hasFreshRecovery => _freshRecovery;
+
+  /// 还没写进恢复备份的原数据（备份写入失败时留在内存里，可先导出）。
+  /// 它备份成功之前，应用不会往本地存储写入任何新数据。
+  RecoveryBackup? get pendingRecovery => _pendingRecovery;
+
+  /// 恢复备份（最新在前），还没写进去的那份排在最前
+  List<RecoveryBackup> get recoveryBackups => [?_pendingRecovery, ..._recovery];
+
+  /// 删除一份恢复备份（[index] 对应 [recoveryBackups] 的下标）。
+  /// 删的若是最前面那份还没写进备份的原数据，等于放弃它：应用随后照常保存当前数据。
+  Future<void> removeRecoveryBackup(int index) async {
+    if (_pendingRecovery != null && index == 0) {
+      _pendingRecovery = null;
+      await _save();
+    } else {
+      final at = index - (_pendingRecovery != null ? 1 : 0);
+      if (at < 0 || at >= _recovery.length) return;
+      _recovery = await RecoveryStore.replace(_prefs, [..._recovery]..removeAt(at));
+    }
+    notifyListeners();
+  }
+
   void _commit() {
     notifyListeners();
     _save();
@@ -168,11 +225,32 @@ class AppStore extends ChangeNotifier {
 
   Future<void> _save() async {
     try {
+      await _flushRecovery();
       await _prefs.setString(storageKey, jsonEncode(toJson()));
       saveError = null;
     } catch (err) {
-      saveError = '本地存储写入失败，数据或图片可能未保存';
+      saveError = _pendingRecovery != null
+          ? '本地数据读取失败，恢复备份还没写成：为避免丢失，新数据暂不保存'
+          : '本地存储写入失败，数据或图片可能未保存';
     }
+  }
+
+  /// 把等待留存的原数据写进恢复备份：写成功才解除等待，写失败时抛出并继续等待。
+  /// 并发的保存共用同一次写入。
+  Future<void> _flushRecovery() {
+    final pending = _pendingRecovery;
+    if (pending == null) return Future.value();
+    return _recoveryFlush ??= () async {
+      try {
+        _recovery = await RecoveryStore.replace(
+          _prefs,
+          [pending, ..._recovery.where((e) => e.raw != pending.raw)],
+        );
+        if (identical(_pendingRecovery, pending)) _pendingRecovery = null;
+      } finally {
+        _recoveryFlush = null;
+      }
+    }();
   }
 
   /* ------------------------- 物品 ------------------------- */
@@ -199,6 +277,13 @@ class AppStore extends ChangeNotifier {
     String note = '',
     String? disposedAt,
     double? disposalPrice,
+    String typeName = '',
+    String spec = '',
+    String purpose = '',
+    String purchaseChannel = '',
+    bool xianyuListed = false,
+    double? listingPrice,
+    bool sold = false,
   }) {
     final now = nowIso();
     final item = Item(
@@ -211,23 +296,34 @@ class AppStore extends ChangeNotifier {
       price: price < 0 ? 0 : price,
       purchaseDate: purchaseDate,
       warrantyMonths: warrantyMonths < 0 ? 0 : warrantyMonths,
-      status: status,
+      // 售出即已处理
+      status: sold ? 'discarded' : status,
       image: image,
       note: note.trim(),
       disposedAt: disposedAt,
       disposalPrice: disposalPrice,
       createdAt: now,
       updatedAt: now,
-    );
+      typeName: typeName.trim(),
+      spec: spec.trim(),
+      purpose: purpose.trim(),
+      purchaseChannel: purchaseChannel.trim(),
+      xianyuListed: xianyuListed,
+      listingPrice: listingPrice,
+      sold: sold,
+    )..normalizeSale();
     items.insert(0, item);
     _commit();
     return item;
   }
 
-  /// 批量新增（CSV 导入），返回导入数量
+  /// 批量新增（CSV / Excel 导入），返回导入数量
   int addItemsBulk(List<Item> newItems) {
     final valid = newItems.where((it) => it.name.trim().isNotEmpty).toList();
     if (valid.isEmpty) return 0;
+    for (final it in valid) {
+      it.normalizeSale();
+    }
     items = [...valid, ...items];
     _commit();
     return valid.length;
@@ -239,6 +335,7 @@ class AppStore extends ChangeNotifier {
     if (idx < 0) return;
     final target = items[idx];
     edited.applyTo(target);
+    target.normalizeSale();
     target.updatedAt = nowIso();
     _commit();
   }
@@ -248,6 +345,7 @@ class AppStore extends ChangeNotifier {
     final item = getItem(id);
     if (item == null) return;
     patch(item);
+    item.normalizeSale();
     item.updatedAt = nowIso();
     _commit();
   }
@@ -498,7 +596,10 @@ class AppStore extends ChangeNotifier {
 
   /* ------------------------- 统计 ------------------------- */
 
-  List<Item> activeItems() => items.where((it) => it.status != 'discarded').toList();
+  /// 在库（名下已有）：不含已处理与待购。资产类统计都以在库为准。
+  static bool inLibrary(Item it) => it.status != 'discarded' && !it.isWishlist;
+
+  List<Item> activeItems() => items.where(inLibrary).toList();
 
   double totalValue([List<Item>? source]) {
     return (source ?? activeItems()).fold(0.0, (sum, it) => sum + it.value);
@@ -540,7 +641,7 @@ class AppStore extends ChangeNotifier {
 
   int spaceItemCount(String spaceId, {bool includeChildren = true}) {
     final ids = includeChildren ? collectDescendantIds(spaceId) : [spaceId];
-    return items.where((it) => ids.contains(it.spaceId) && it.status != 'discarded').length;
+    return items.where((it) => ids.contains(it.spaceId) && inLibrary(it)).length;
   }
 
   SpaceUsage spaceUsage(String spaceId, {bool includeChildren = true}) {
@@ -624,6 +725,8 @@ class AppStore extends ChangeNotifier {
   List<AssetMonthPoint> monthlyAssetSeries() {
     final changes = <String, double>{};
     for (final it in items) {
+      // 待购物品还没花钱，不计入
+      if (it.isWishlist) continue;
       final buy = it.purchaseDate;
       if (buy != null && buy.length >= 7) {
         final m = buy.substring(0, 7);
@@ -654,6 +757,112 @@ class AppStore extends ChangeNotifier {
       guard += 1;
     }
     return points;
+  }
+
+  /* ------------------------- 待购 / 闲鱼转卖 / 购入支出 ------------------------- */
+
+  /// 待购物品（需要但尚未购入），最新在前
+  List<Item> wishlistItems() => items.where((it) => it.isWishlist).toList();
+
+  /// 闲鱼在售（已挂出且未售出），最新在前
+  List<Item> xianyuListedItems() => items.where((it) => it.isOnSale).toList();
+
+  /// 已售出物品，按出售日期从近到远
+  List<Item> soldItems() {
+    final list = items.where((it) => it.sold).toList();
+    list.sort((a, b) => (b.disposedAt ?? '').compareTo(a.disposedAt ?? ''));
+    return list;
+  }
+
+  /// 闲鱼转卖统计：在售件数与标价合计、已售件数与到账合计、已售原值与回收率（%）。
+  /// 回收率口径与 [disposalStats] 一致：只算填了到账金额的售出物品。
+  ({int listedCount, double listedAsk, int soldCount, double soldIncome, double soldCost, int recoveryPct})
+      xianyuStats() {
+    final listed = xianyuListedItems();
+    final sold = soldItems();
+    final ask = listed.fold(0.0, (s, it) => s + (it.listingPrice ?? 0));
+    final income = sold.fold(0.0, (s, it) => s + (it.disposalPrice ?? 0));
+    final priced = sold.where((it) => it.disposalPrice != null).toList();
+    final cost = priced.fold(0.0, (s, it) => s + it.value);
+    final pct = cost > 0 ? (income / cost * 100).round() : 0;
+    return (
+      listedCount: listed.length,
+      listedAsk: ask,
+      soldCount: sold.length,
+      soldIncome: income,
+      soldCost: cost,
+      recoveryPct: pct,
+    );
+  }
+
+  /// 某分类下已使用的物品类型（按使用次数降序，同次数按名称）
+  List<String> typesForCategory(String categoryId) {
+    final counts = <String, int>{};
+    for (final it in items) {
+      if (it.categoryId != categoryId || it.typeName.isEmpty) continue;
+      counts[it.typeName] = (counts[it.typeName] ?? 0) + 1;
+    }
+    final names = counts.keys.toList()
+      ..sort((a, b) {
+        final byCount = counts[b]!.compareTo(counts[a]!);
+        return byCount != 0 ? byCount : a.compareTo(b);
+      });
+    return names;
+  }
+
+  /// 购入支出：本月 / 今年 / 累计的购入金额与件数，以及近 [recentMonths] 个月
+  /// 每月的购入件数与金额（逐月补齐）。只算买过的物品，待购不计。
+  PurchaseSpendStats purchaseSpendStats({int recentMonths = 12}) {
+    final now = DateTime.now();
+    final thisMonth = toISODate(now).substring(0, 7);
+    final thisYear = thisMonth.substring(0, 4);
+    final countByMonth = <String, int>{};
+    final amountByMonth = <String, double>{};
+    var month = 0.0;
+    var monthCount = 0;
+    var year = 0.0;
+    var yearCount = 0;
+    var total = 0.0;
+    var totalCount = 0;
+    for (final it in items) {
+      if (it.isWishlist) continue;
+      final date = it.purchaseDate;
+      if (date == null || date.length < 7) continue;
+      final month0 = date.substring(0, 7);
+      final amount = it.value;
+      countByMonth[month0] = (countByMonth[month0] ?? 0) + 1;
+      amountByMonth[month0] = (amountByMonth[month0] ?? 0) + amount;
+      total += amount;
+      totalCount += 1;
+      if (month0 == thisMonth) {
+        month += amount;
+        monthCount += 1;
+      }
+      if (month0.startsWith(thisYear)) {
+        year += amount;
+        yearCount += 1;
+      }
+    }
+    final points = <PurchaseMonthPoint>[];
+    var cursor = DateTime(now.year, now.month - (recentMonths - 1));
+    for (var i = 0; i < recentMonths; i++) {
+      final key = toISODate(cursor).substring(0, 7);
+      points.add(PurchaseMonthPoint(
+        month: key,
+        count: countByMonth[key] ?? 0,
+        amount: amountByMonth[key] ?? 0,
+      ));
+      cursor = DateTime(cursor.year, cursor.month + 1);
+    }
+    return PurchaseSpendStats(
+      month: month,
+      monthCount: monthCount,
+      year: year,
+      yearCount: yearCount,
+      total: total,
+      totalCount: totalCount,
+      months: points,
+    );
   }
 
   /* ------------------------- 整理建议引擎 ------------------------- */
@@ -867,6 +1076,35 @@ class AssetMonthPoint {
   const AssetMonthPoint({required this.month, required this.cumulativeInvested});
   final String month; // yyyy-MM
   final double cumulativeInvested;
+}
+
+/// 某个月的购入支出
+class PurchaseMonthPoint {
+  const PurchaseMonthPoint({required this.month, required this.count, required this.amount});
+  final String month; // yyyy-MM
+  final int count;
+  final double amount;
+}
+
+/// 购入支出统计（本月 / 今年 / 累计 + 近 N 个月逐月）
+class PurchaseSpendStats {
+  const PurchaseSpendStats({
+    required this.month,
+    required this.monthCount,
+    required this.year,
+    required this.yearCount,
+    required this.total,
+    required this.totalCount,
+    required this.months,
+  });
+
+  final double month;
+  final int monthCount;
+  final double year;
+  final int yearCount;
+  final double total;
+  final int totalCount;
+  final List<PurchaseMonthPoint> months;
 }
 
 class SiteStats {

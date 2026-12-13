@@ -27,7 +27,9 @@ class AnalyticsPage extends StatelessWidget {
         final stats = store.siteStats();
         final cats = store.categoryStats().where((c) => c.count > 0).toList()
           ..sort((a, b) => b.value.compareTo(a.value));
-        final statuses = store.statusStats().where((s) => s.count > 0 && s.key != 'discarded').toList();
+        // 待购还没买到，不算状态分布
+        final statuses =
+            store.statusStats().where((s) => s.count > 0 && s.key != 'discarded' && s.key != 'wishlist').toList();
         final List<({Space room, SpaceUsage usage})> rooms =
             store.rootSpaces().map((r) => (room: r, usage: store.spaceUsage(r.id))).toList()
               ..sort((a, b) => (b.usage.pct ?? 0).compareTo(a.usage.pct ?? 0));
@@ -44,6 +46,9 @@ class AnalyticsPage extends StatelessWidget {
         final series = store.monthlyAssetSeries();
         final recentDisposed = store.disposedItems().toList()
           ..sort((a, b) => (b.disposedAt ?? '').compareTo(a.disposedAt ?? ''));
+        final wishlist = store.wishlistItems();
+        final wishValue = wishlist.fold(0.0, (s, it) => s + it.value);
+        final spend = store.purchaseSpendStats();
 
         return pageContainer(
           context,
@@ -128,7 +133,22 @@ class AnalyticsPage extends StatelessWidget {
                 iconBg: context.gc.accentWeak,
                 iconColor: context.gc.accent,
               ),
+              StatCard(
+                icon: Icons.shopping_cart_outlined,
+                label: '待购物品',
+                value: '${wishlist.length}',
+                valueSuffix: '件',
+                hint: wishValue > 0 ? '预计花费 ${money(wishValue)}，不计入资产' : '尚未购入，不计入资产',
+                iconBg: context.gc.amberWeak,
+                iconColor: context.gc.amber,
+              ),
             ]),
+            const SizedBox(height: kSectionGap),
+            twoColumns(
+              context,
+              _resaleCard(context, store.xianyuStats()),
+              _spendCard(context, spend),
+            ),
             const SizedBox(height: kSectionGap),
             twoColumns(
               context,
@@ -364,11 +384,11 @@ class AnalyticsPage extends StatelessWidget {
   Widget _disposalCard(BuildContext context, List<Item> recentDisposed) {
     return SectionCard(
       title: '处置记录',
-      sub: '最近处置的物品与残值',
+      sub: '最近处置 / 售出的物品与回收金额',
       child: recentDisposed.isEmpty
           ? const EmptyState(
               title: '还没有处置记录',
-              desc: '在整理建议或物品详情里「处理掉」物品后，这里会记录残值与回收率。',
+              desc: '在整理建议或物品详情里「处理掉」或「登记售出」物品后，这里会记录回收金额与回收率。',
               icon: Icons.delete_sweep_outlined,
             )
           : Column(
@@ -385,32 +405,59 @@ class AnalyticsPage extends StatelessWidget {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                  item.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: context.gc.ink,
-                                  ),
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        item.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: context.gc.ink,
+                                        ),
+                                      ),
+                                    ),
+                                    // 售出与送人 / 回收 / 丢弃区分开
+                                    if (item.sold) ...[
+                                      const SizedBox(width: 6),
+                                      MiniBadge(
+                                        label: '已售',
+                                        color: context.gc.primary,
+                                        bg: context.gc.primaryWeak,
+                                      ),
+                                    ],
+                                  ],
                                 ),
                                 Text(
-                                  '处置于 ${item.disposedAt != null ? formatDate(item.disposedAt) : '—'}'
-                                  ' · 原值 ${money(item.value)}',
+                                  item.sold
+                                      ? '售出于 ${item.disposedAt != null ? formatDate(item.disposedAt) : '—'}'
+                                          ' · 原值 ${money(item.value)}'
+                                      : '处置于 ${item.disposedAt != null ? formatDate(item.disposedAt) : '—'}'
+                                          ' · 原值 ${money(item.value)}',
                                   style: TextStyle(fontSize: 11.5, color: context.gc.muted),
                                 ),
                               ],
                             ),
                           ),
                           const SizedBox(width: 8),
-                          Text(
-                            item.disposalPrice != null ? money(item.disposalPrice!) : '—',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: item.disposalPrice != null ? context.gc.primary : context.gc.muted2,
-                            ),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text(
+                                item.sold ? '到账' : '残值',
+                                style: TextStyle(fontSize: 10.5, color: context.gc.muted2),
+                              ),
+                              Text(
+                                item.disposalPrice != null ? money(item.disposalPrice!) : '—',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: item.disposalPrice != null ? context.gc.primary : context.gc.muted2,
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -418,6 +465,223 @@ class AnalyticsPage extends StatelessWidget {
                   ),
               ],
             ),
+    );
+  }
+
+  /* ------------------------- 闲鱼转卖 / 购入支出 ------------------------- */
+
+  Widget _resaleCard(
+    BuildContext context,
+    ({int listedCount, double listedAsk, int soldCount, double soldIncome, double soldCost, int recoveryPct}) stats,
+  ) {
+    final store = AppStore.instance;
+    // 在售的排前面，其后是按出售日期从近到远的已售物品；与右侧「购入支出」等高，只列最近 5 条，
+    // 完整清单在物品库的「闲鱼在售 / 已售出」筛选里
+    final rows = [...store.xianyuListedItems(), ...store.soldItems()];
+    return SectionCard(
+      title: '闲鱼转卖',
+      sub: '挂闲鱼的标价、售出到账与回收率',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              _tile(context, '闲鱼在售', '${stats.listedCount} 件', '标价合计 ${money(stats.listedAsk)}',
+                  color: context.gc.accent, weak: context.gc.accentWeak),
+              const SizedBox(width: 8),
+              _tile(context, '已售出', '${stats.soldCount} 件', '到账合计 ${money(stats.soldIncome)}',
+                  color: context.gc.primary, weak: context.gc.primaryWeak),
+              const SizedBox(width: 8),
+              _tile(context, '转卖回收率', '${stats.recoveryPct}%', '到账 ÷ 售出原值',
+                  color: context.gc.blue, weak: context.gc.blueWeak),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (rows.isEmpty)
+            const EmptyState(
+              title: '还没有转卖记录',
+              desc: '在物品表单里打开「挂闲鱼」，卖出后点「登记售出」，这里会汇总标价、到账与回收率。',
+              icon: Icons.storefront_outlined,
+            )
+          else
+            for (final item in rows.take(5))
+              InkWell(
+                onTap: () => openItemDetail(context, item.id),
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: context.gc.ink),
+                            ),
+                            Text(
+                              item.sold
+                                  ? '售出于 ${item.disposedAt != null ? formatDate(item.disposedAt) : '—'}'
+                                      ' · 购入 ${money(item.price)}'
+                                  : '挂闲鱼中 · 购入 ${money(item.price)}',
+                              style: TextStyle(fontSize: 11.5, color: context.gc.muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            item.sold ? '到账' : '在售',
+                            style: TextStyle(fontSize: 10.5, color: context.gc.muted2),
+                          ),
+                          Text(
+                            item.sold
+                                ? (item.disposalPrice != null ? money(item.disposalPrice!) : '—')
+                                : (item.listingPrice != null ? money(item.listingPrice!) : '—'),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: item.sold ? context.gc.primary : context.gc.accent,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+
+  Widget _spendCard(BuildContext context, PurchaseSpendStats spend) {
+    return SectionCard(
+      title: '购入支出',
+      sub: '按购入日期统计已购入物品的花费（不含待购）',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              _tile(context, '本月', money(spend.month), '${spend.monthCount} 件',
+                  color: context.gc.primary, weak: context.gc.primaryWeak),
+              const SizedBox(width: 8),
+              _tile(context, '今年', money(spend.year), '${spend.yearCount} 件',
+                  color: context.gc.blue, weak: context.gc.blueWeak),
+              const SizedBox(width: 8),
+              _tile(context, '累计', money(spend.total), '${spend.totalCount} 件有购入日期',
+                  color: context.gc.ink, weak: context.gc.surfaceSoft),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text('近 12 个月', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: context.gc.ink)),
+          const SizedBox(height: 8),
+          _monthBars(context, spend.months),
+        ],
+      ),
+    );
+  }
+
+  /// 区块顶部的小统计块（等宽三列）
+  Widget _tile(
+    BuildContext context,
+    String label,
+    String value,
+    String hint, {
+    required Color color,
+    required Color weak,
+  }) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        decoration: BoxDecoration(color: weak, borderRadius: BorderRadius.circular(12)),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: TextStyle(fontSize: 11.5, color: context.gc.muted)),
+            const SizedBox(height: 2),
+            Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: color, height: 1.2),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              hint,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, color: context.gc.muted),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 近 N 个月的购入支出柱状图（长按 / 悬停看明细）
+  Widget _monthBars(BuildContext context, List<PurchaseMonthPoint> months) {
+    final maxAmount = months.fold<double>(0, (m, p) => p.amount > m ? p.amount : m);
+    if (maxAmount <= 0) {
+      return const EmptyState(
+        title: '还没有购入日期数据',
+        desc: '给物品填写购入日期后，这里会按月统计购入支出。',
+        icon: Icons.calendar_month_outlined,
+      );
+    }
+    return SizedBox(
+      height: 140,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          for (final p in months)
+            Expanded(
+              child: Tooltip(
+                message: '${p.month}：${p.count} 件 · ${money(p.amount)}',
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2.5),
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final height = constraints.maxHeight;
+                            return Align(
+                              alignment: Alignment.bottomCenter,
+                              child: Container(
+                                // 当月高亮；没有购入的月份留一条细线占位
+                                width: double.infinity,
+                                height: p.amount <= 0 ? 2 : (p.amount / maxAmount * height).clamp(3.0, height),
+                                decoration: BoxDecoration(
+                                  color: p.amount <= 0
+                                      ? context.gc.lineStrong
+                                      : (p == months.last ? context.gc.primary : context.gc.primary.withValues(alpha: 0.45)),
+                                  borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        '${int.parse(p.month.substring(5))}月',
+                        style: TextStyle(fontSize: 10, color: context.gc.muted2),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 

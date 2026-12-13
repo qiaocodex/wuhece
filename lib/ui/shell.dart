@@ -10,6 +10,7 @@ import '../ui/theme.dart';
 import '../ui/widgets.dart';
 import 'pages/ai_chat_page.dart';
 import 'pages/analytics_page.dart';
+import 'pages/backup_data_page.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/insights_page.dart';
 import 'pages/item_form.dart';
@@ -61,6 +62,7 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _index = 0;
+  bool _startupNoticesHandled = false;
   bool _firstRunHandled = false;
   final GlobalKey<ItemsPageState> _itemsKey = GlobalKey();
 
@@ -91,6 +93,21 @@ class _HomeShellState extends State<HomeShell> {
       context,
       MaterialPageRoute<void>(builder: (_) => const AiChatPage()),
     );
+  }
+
+  /// 启动提示：本地数据读取失败的提醒排在最前（比首次引导更要紧），看完再走首次引导
+  Future<void> _maybeStartupNotices() async {
+    if (_startupNoticesHandled) return;
+    _startupNoticesHandled = true;
+    var goBackup = false;
+    if (widget.store.hasFreshRecovery) {
+      goBackup =
+          await showResponsive<bool>(context, builder: (_) => const _RecoveryNoticeSheet()) == true;
+    }
+    if (!mounted) return;
+    _maybeFirstRun();
+    // 首次引导正在弹时不叠页面（实际上两者不会同时出现）
+    if (goBackup && widget.store.seenWelcome) openBackupDataPage(context);
   }
 
   /// 首次启动：三选一（示例数据 / 从 Web 版导入 / 空白开始）
@@ -137,7 +154,7 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
-    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeFirstRun());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeStartupNotices());
 
     final wide = isWide(context);
     final body = IndexedStack(index: _index, children: _pages(_itemsKey));
@@ -195,16 +212,23 @@ class _HomeShellState extends State<HomeShell> {
           child: const Icon(Icons.inventory_2_outlined, size: 17, color: Colors.white),
         ),
         SizedBox(width: 9),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('物盒册', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: context.gc.ink, height: 1.1)),
-            Text(
-              'ASSET & SPACE',
-              style: TextStyle(fontSize: 8.5, letterSpacing: 1.1, color: context.gc.muted2, fontWeight: FontWeight.w600),
+        // 窄屏手机上标题区很窄：放不下时整体等比缩小，而不是溢出
+        Flexible(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('物盒册', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: context.gc.ink, height: 1.1)),
+                Text(
+                  'ASSET & SPACE',
+                  style: TextStyle(fontSize: 8.5, letterSpacing: 1.1, color: context.gc.muted2, fontWeight: FontWeight.w600),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ],
     );
@@ -407,6 +431,56 @@ class _SidebarItem extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/* ------------------------- 数据读取失败提醒 ------------------------- */
+
+/// 启动提醒：本地数据读取失败，原数据已留存为恢复备份（每次启动最多提示一次）
+class _RecoveryNoticeSheet extends StatelessWidget {
+  const _RecoveryNoticeSheet();
+
+  @override
+  Widget build(BuildContext context) {
+    final body = TextStyle(fontSize: 13, color: context.gc.inkSoft, height: 1.6);
+    return FormScaffold(
+      title: '本地数据读取失败',
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(color: context.gc.amberWeak, borderRadius: BorderRadius.circular(12)),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.warning_amber_rounded, size: 18, color: context.gc.amber),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '现在显示的是示例数据，不是你原来的记录。',
+                    style: TextStyle(fontSize: 13, color: context.gc.ink, height: 1.5, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text('为了不丢数据，原来的内容没有被直接覆盖：', style: body),
+          const SizedBox(height: 6),
+          Text('· 已原样留存为一份「恢复备份」\n· 在「备份数据」页可以导出保存，排查原因后再恢复', style: body),
+          const SizedBox(height: 6),
+        ],
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('知道了')),
+        FilledButton.icon(
+          onPressed: () => Navigator.pop(context, true),
+          icon: const Icon(Icons.folder_open_outlined, size: 14),
+          label: const Text('去备份数据'),
+        ),
+      ],
     );
   }
 }

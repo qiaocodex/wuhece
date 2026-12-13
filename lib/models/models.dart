@@ -1,20 +1,49 @@
-/// 数据模型：字段与 Web 版 `guiwu.data.v2` 的 JSON Schema 完全一致，
+/// 数据模型：字段与 Web 版 `guiwu.data.v2` 的 JSON Schema 兼容，
 /// 因此 Web 版导出的 JSON 备份可以直接导入本应用（反之亦然）。
+/// v1.4.0 的处置字段与 v1.8 的物品扩展字段（typeName / spec / purpose /
+/// purchaseChannel / xianyuListed / listingPrice / sold）均为可选键，
+/// 旧数据缺省走默认值。
 library;
 
-/// 物品状态展示元数据（对应 Web 版 STATUS）
+/// 物品状态展示元数据（对应 Web 版 STATUS；wishlist 待购为本应用扩展）
 class StatusMeta {
   const StatusMeta(this.label, this.tone);
-  final String label; // 在用 / 闲置 / 借出 / 已处理
-  final String tone; // green / amber / blue / gray
+  final String label; // 在用 / 闲置 / 借出 / 待购 / 已处理
+  final String tone; // green / amber / blue / accent / gray
 }
 
+/// 状态键的展示顺序（表单与物品库筛选用；kStatusMeta 为唯一的状态名来源）
 const Map<String, StatusMeta> kStatusMeta = {
   'in_use': StatusMeta('在用', 'green'),
   'idle': StatusMeta('闲置', 'amber'),
   'lent': StatusMeta('借出', 'blue'),
+  'wishlist': StatusMeta('待购', 'accent'),
   'discarded': StatusMeta('已处理', 'gray'),
 };
+
+/// 可选字符串：非字符串也尽量转成文本，null / 缺省回落默认值（不抛异常）
+String optString(Object? value, [String fallback = '']) {
+  if (value == null) return fallback;
+  final text = value.toString();
+  return text.isEmpty ? fallback : text;
+}
+
+/// 可选数字：数字或数字文本 → double，其余为 null
+double? optDouble(Object? value) {
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value.trim());
+  return null;
+}
+
+/// 可选布尔：true / 1 / "是" / "y" / "true" 视为真，其余为假
+bool optBool(Object? value) {
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  if (value is String) {
+    return const {'true', '1', '是', 'y', 'yes', '√', '✓'}.contains(value.trim().toLowerCase());
+  }
+  return false;
+}
 
 /// 空间类型元数据（对应 Web 版 SPACE_TYPES）
 class SpaceTypeMeta {
@@ -81,6 +110,13 @@ class Item {
     List<UsageLog>? logs,
     required this.createdAt,
     required this.updatedAt,
+    this.typeName = '',
+    this.spec = '',
+    this.purpose = '',
+    this.purchaseChannel = '',
+    this.xianyuListed = false,
+    this.listingPrice,
+    this.sold = false,
   })  : tags = tags ?? [],
         logs = logs ?? [];
 
@@ -103,11 +139,56 @@ class Item {
 
   /// 处置残值（元，卖掉/回收所得）
   double? disposalPrice;
+
+  /* ---- v1.8 扩展字段（均可选，旧数据缺省） ---- */
+
+  /// 物品类型（分类下的二级分类，自由文本）
+  String typeName;
+
+  /// 配置 / 规格
+  String spec;
+
+  /// 用处
+  String purpose;
+
+  /// 购入渠道（京东 / 淘宝 / 线下 …）
+  String purchaseChannel;
+
+  /// 是否挂在闲鱼在售
+  bool xianyuListed;
+
+  /// 闲鱼在售价格（元）
+  double? listingPrice;
+
+  /// 是否已售出。售出即视为已处理：出售日期与到账金额复用
+  /// [disposedAt] / [disposalPrice]，现有处置统计与资产曲线自动纳入。
+  bool sold;
+
   List<UsageLog> logs;
   String updatedAt;
 
-  /// 总价值 = 单价 × 数量
+  /// 总价值 = 购入价格 × 数量
   double get value => price * quantity;
+
+  /// 待购（需要但尚未购入，不计入资产）
+  bool get isWishlist => status == 'wishlist';
+
+  /// 闲鱼在售（已挂出且未售出、未处理）
+  bool get isOnSale => xianyuListed && !sold && status != 'discarded';
+
+  /// 编辑后维持转卖信息的一致性（只对已售出的物品生效）：
+  /// - 已售出且仍为「已处理」→ 不再在售
+  /// - 已售出但状态被改离「已处理」→ 视为撤销出售，清掉出售日期与到账金额
+  void normalizeSale() {
+    if (!sold) return;
+    if (status == 'discarded') {
+      xianyuListed = false;
+    } else {
+      sold = false;
+      disposedAt = null;
+      disposalPrice = null;
+    }
+  }
 
   factory Item.fromJson(Map<String, dynamic> json) => Item(
         id: json['id'] as String? ?? '',
@@ -130,6 +211,13 @@ class Item {
             .toList(),
         createdAt: json['createdAt'] as String? ?? '',
         updatedAt: json['updatedAt'] as String? ?? '',
+        typeName: optString(json['typeName']),
+        spec: optString(json['spec']),
+        purpose: optString(json['purpose']),
+        purchaseChannel: optString(json['purchaseChannel']),
+        xianyuListed: optBool(json['xianyuListed']),
+        listingPrice: optDouble(json['listingPrice']),
+        sold: optBool(json['sold']),
       );
 
   Map<String, dynamic> toJson() => {
@@ -150,6 +238,13 @@ class Item {
         'logs': logs.map((l) => l.toJson()).toList(),
         'createdAt': createdAt,
         'updatedAt': updatedAt,
+        'typeName': typeName,
+        'spec': spec,
+        'purpose': purpose,
+        'purchaseChannel': purchaseChannel,
+        'xianyuListed': xianyuListed,
+        'listingPrice': listingPrice,
+        'sold': sold,
       };
 
   /// 深拷贝（表单草稿用：tags / logs 各自新建列表）
@@ -171,6 +266,13 @@ class Item {
         logs: List<UsageLog>.of(logs),
         createdAt: createdAt,
         updatedAt: updatedAt,
+        typeName: typeName,
+        spec: spec,
+        purpose: purpose,
+        purchaseChannel: purchaseChannel,
+        xianyuListed: xianyuListed,
+        listingPrice: listingPrice,
+        sold: sold,
       );
 
   /// 把编辑后的可变字段写回目标对象（不动 id / createdAt）
@@ -188,6 +290,13 @@ class Item {
     other.note = note;
     other.disposedAt = disposedAt;
     other.disposalPrice = disposalPrice;
+    other.typeName = typeName;
+    other.spec = spec;
+    other.purpose = purpose;
+    other.purchaseChannel = purchaseChannel;
+    other.xianyuListed = xianyuListed;
+    other.listingPrice = listingPrice;
+    other.sold = sold;
   }
 }
 

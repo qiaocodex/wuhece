@@ -2,11 +2,37 @@
 library;
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 
 /// Web 端始终支持选择文件
 bool get filePickSupported => true;
+
+/// 用户选中的文件（原始字节）
+class PickedBytes {
+  const PickedBytes({required this.name, required this.bytes});
+  final String name;
+  final Uint8List bytes;
+}
+
+/// 选择要导入的物品表格（Excel 工作簿 / CSV）；取消返回 null
+Future<PickedBytes?> pickItemTableFile() async {
+  final file = await openFile(acceptedTypeGroups: const [
+    XTypeGroup(
+      label: 'Excel 工作簿',
+      extensions: ['xlsx'],
+      mimeTypes: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    ),
+    XTypeGroup(
+      label: 'CSV 表格',
+      extensions: ['csv'],
+      mimeTypes: ['text/csv'],
+    ),
+  ]);
+  if (file == null) return null;
+  return PickedBytes(name: file.name, bytes: await file.readAsBytes());
+}
 
 /// 打开文件选择器读取文本内容（取消返回 null）
 Future<String?> pickTextFileContent({

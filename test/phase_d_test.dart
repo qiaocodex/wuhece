@@ -108,8 +108,10 @@ void main() {
       expect(valueAt('2026-01'), 300); // 100 + 200
       expect(valueAt('2026-02'), 300); // 无变化
       expect(valueAt('2026-03'), 300 - 80 + 300); // 回收 80 + 购入 300
-      // 曲线到当前月为止连续
-      expect(series.last.month, '2026-11');
+      // 曲线到当前月为止连续（按运行时的当前月份断言，不写死）
+      final now = DateTime.now();
+      final thisMonth = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+      expect(series.last.month, thisMonth);
     });
   });
 

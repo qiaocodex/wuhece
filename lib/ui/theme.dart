@@ -60,6 +60,7 @@ class GuiwuColors {
         'green' => primary,
         'amber' => amber,
         'blue' => blue,
+        'accent' => accent,
         'gray' => muted,
         _ => primary,
       };
@@ -69,6 +70,7 @@ class GuiwuColors {
         'green' => primaryWeak,
         'amber' => amberWeak,
         'blue' => blueWeak,
+        'accent' => accentWeak,
         'gray' => bgDeep,
         _ => primaryWeak,
       };

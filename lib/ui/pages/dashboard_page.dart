@@ -65,7 +65,7 @@ class DashboardPage extends StatelessWidget {
                 icon: Icons.account_balance_wallet_outlined,
                 label: '资产总值',
                 value: money(stats.value),
-                hint: '按单价 × 数量估算',
+                hint: '按购入价格 × 数量估算',
                 iconBg: context.gc.accentWeak,
                 iconColor: context.gc.accent,
               ),

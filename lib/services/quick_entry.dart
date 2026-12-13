@@ -3,6 +3,9 @@
 /// 「买了体脂秤39.9」「昨天买了个保温杯 99 块，放厨房」这类高频句式
 /// 无需等大模型思考，直接本地解析落库（毫秒级）；解析不了再回退 AI 对话。
 /// [applyEntryToStore] 同时被 AI 的 add_item 工具调用，保证两条路径落库行为一致。
+///
+/// v1.8：「想买 / 想要 / 打算买…」记为待购；句子里的购入渠道（京东 / 淘宝 / 拼多多…）
+/// 会填入「购入渠道」并从品名里摘掉。卖出 / 挂闲鱼是对已有物品的改动，一律交给 AI。
 library;
 
 import '../models/models.dart';
@@ -19,6 +22,8 @@ class QuickEntry {
     this.warrantyMonths = 0,
     this.categoryName,
     this.spaceName,
+    this.status,
+    this.purchaseChannel,
   });
 
   final String name;
@@ -26,6 +31,12 @@ class QuickEntry {
   final int quantity;
   final int warrantyMonths;
   final String purchaseDate;
+
+  /// 状态：null = 正常购入，'wishlist' = 待购（还没买）
+  final String? status;
+
+  /// 识别到的购入渠道（如 京东 / 淘宝），没有则为 null
+  final String? purchaseChannel;
 
   /// 猜测的分类名（可能不存在于分类列表，落库时按需创建/回落）
   final String? categoryName;
@@ -39,12 +50,23 @@ class QuickEntry {
 /// 问句/非录入语义特征：命中即放弃快路径，交给 AI
 final RegExp _questionRe = RegExp(
     r'？|\?|多少|怎么|什么|为什么|哪个|哪些|什么时候|几[个块天月年]|统计|总结|分析|建议|对比|查询|查一下|帮我查|保修期|还是|如果|值不值|亏|推荐'
-    r'|卖|退货|收入|工资|报销|预算|多久|何时|(?:小时|分钟|秒钟?)');
+    r'|卖|售|挂闲鱼|转卖|转让|出掉|退货|收入|工资|报销|预算|多久|何时|(?:小时|分钟|秒钟?)');
 
 /// 录入意图动词（宽松匹配，配合问句门控使用）
 final RegExp _addVerbRe = RegExp(r'买了|买个|买一|买|购入|购得|入手|入了|收了|添置|囤了');
 
 final RegExp _punctBothRe = RegExp(r'^[，,。．.！!、；;：:\s~～]+|[，,。．.！!、；;：:\s~～]+$');
+
+/// 常见购入渠道（长的在前，避免「抖音」抢了「抖音商城」）
+const List<String> _channels = [
+  '拼多多', '京东', '淘宝', '天猫', '闲鱼', '抖音商城', '抖音', '小红书', '得物', '唯品会', '苏宁易购', '苏宁',
+  '网易严选', '小米商城', '华为商城', '官网', '线下', '超市', '便利店', '药店', '代购',
+];
+
+/// 句首的「想买」类说法 → 待购（允许前面带「帮我记一下」这类引导词）
+final RegExp _wishlistRe = RegExp(
+    r'^(我|帮我)?\s*(记一下|记一笔|记录一下|记录|录入一下|录入|登记一下|登记|添加)?\s*'
+    r'(想要|想买|打算买|准备买|计划买|想入手|打算入手|准备入手|种草了|种草)');
 
 /// 常见词 → 分类名（仅当分类列表里存在同名分类时才生效，不自动创建）
 const Map<String, List<String>> _categoryHints = {
@@ -89,6 +111,19 @@ QuickEntry? tryQuickEntry(String input, AppStore store) {
       purchaseDate = toISODate(d);
       rest = rest.replaceFirst(m.group(0)!, ' ');
     }
+    break;
+  }
+
+  /* ---- 1.5 购入渠道（先摘掉，避免「京东买的」混进品名） ---- */
+  String? purchaseChannel;
+  for (final channel in _channels) {
+    if (!rest.contains(channel)) continue;
+    // 与空间同名的词不算渠道（「放在超市储物间」之类）
+    if (store.spaces.any((s) => s.name == channel)) break;
+    purchaseChannel = channel;
+    rest = rest.replaceFirst(channel, ' ');
+    // 「在京东买的」「从淘宝购入」
+    rest = rest.replaceFirst(RegExp(r'^\s*(在|从|去|上|到)\s*'), ' ');
     break;
   }
 
@@ -177,12 +212,17 @@ QuickEntry? tryQuickEntry(String input, AppStore store) {
   rest = rest.replaceFirst(RegExp('^(我|帮我)(把|给)?'), '').trim();
   rest = rest.replaceFirst(
       RegExp('^(记录一下|记一笔|录入一下|登记一下|记一下|记录|录入|登记|添加一个|新增一个|添加|新增)'), '').trim();
+  // 「想买个保温杯」「想要一台Switch」→ 待购，说法本身不算品名
+  final wishlist = _wishlistRe.hasMatch(input);
+  if (wishlist) {
+    rest = rest.replaceFirst(RegExp('^(想要|想买|打算买|准备买|计划买|想入手|种草了|种草)(个|一个)?'), '').trim();
+  }
   rest = rest.replaceFirst(
       RegExp('^(买了个|买了一个|买了(一)?(双|副|对)|买个|买一[个只台把支双件瓶盒包本套]|买了|买|购入了|购入|入手了|入手|添置了|添置|收了|囤了|入了|进了一批|进了)'),
       '').trim();
   rest = rest.replaceFirst(RegExp('^的'), '').trim();
   // 句尾「买的」「了」等
-  rest = rest.replaceFirst(RegExp(r'(买了?|购入了?|入手了?|收了|囤了|添置了)的?$'), '').trim();
+  rest = rest.replaceFirst(RegExp(r'(买了?|买的|购入了?|入手了?|收了|囤了|添置了|下单了?)的?$'), '').trim();
   rest = rest.replaceFirst(RegExp(r'[了呗啊啦哦呀哈]$'), '').trim();
   // 剥词后残留的标点（「羽毛球拍 ，」等）
   rest = rest
@@ -194,6 +234,8 @@ QuickEntry? tryQuickEntry(String input, AppStore store) {
   if (name.isEmpty || name.length > 24) return null;
   if (RegExp(r'^[\d\s.]+$').hasMatch(name)) return null;
   if (_questionRe.hasMatch(name)) return null;
+  // 待购只认「想买 + 一个干脆的品名」；带一大段说明的交给 AI 判断
+  if (wishlist && (name.contains(RegExp(r'\s')) || name.length > 12)) return null;
 
   /* ---- 7. 分类猜测 ---- */
   final guessedCategory = _guessCategory(name, input, store);
@@ -206,6 +248,8 @@ QuickEntry? tryQuickEntry(String input, AppStore store) {
     purchaseDate: purchaseDate,
     categoryName: guessedCategory.isEmpty ? null : guessedCategory,
     spaceName: (spaceName == null || spaceName.isEmpty) ? null : spaceName,
+    status: wishlist ? 'wishlist' : null,
+    purchaseChannel: purchaseChannel,
   );
 }
 
@@ -223,6 +267,17 @@ Item applyEntryToStore(
   String? spaceName,
   List<String> tags = const [],
   String note = '',
+  // v1.8 扩展（全部可选）
+  String status = 'in_use',
+  String typeName = '',
+  String spec = '',
+  String purpose = '',
+  String purchaseChannel = '',
+  bool xianyuListed = false,
+  double? listingPrice,
+  bool sold = false,
+  String? soldDate,
+  double? soldPrice,
 }) {
   // 分类列表为空时兜底建一个，避免物品落到无效分类
   if (store.categories.isEmpty) store.ensureCategory('其他');
@@ -247,6 +302,7 @@ Item applyEntryToStore(
   }
 
   final date = RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(purchaseDate) ? purchaseDate : toISODate();
+  final wishlist = status == 'wishlist';
 
   return store.addItem(
     name: name,
@@ -254,11 +310,29 @@ Item applyEntryToStore(
     spaceId: spaceId,
     quantity: quantity,
     price: price,
-    purchaseDate: date,
+    // 待购还没买，没有购入日期
+    purchaseDate: wishlist ? null : date,
     warrantyMonths: warrantyMonths,
     tags: tags,
     note: note,
+    status: status,
+    typeName: typeName.trim(),
+    spec: spec.trim(),
+    purpose: purpose.trim(),
+    purchaseChannel: purchaseChannel.trim(),
+    xianyuListed: xianyuListed,
+    listingPrice: listingPrice,
+    sold: sold,
+    // 售出的日期与到账金额落在处置字段上
+    disposedAt: sold ? _dateOrToday(soldDate) : null,
+    disposalPrice: sold ? soldPrice : null,
   );
+}
+
+/// `yyyy-MM-dd` 原样返回，其余（空 / 格式不对）取今天
+String _dateOrToday(String? value) {
+  final text = (value ?? '').trim();
+  return RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(text) ? text : toISODate();
 }
 
 String _fallbackCategoryId(AppStore store) =>

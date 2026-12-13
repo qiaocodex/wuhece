@@ -3,12 +3,42 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:share_plus/share_plus.dart';
 
-/// 当前平台是否支持打开文件选择器导入（file_selector 尚不支持 Android）
+/// 当前平台是否支持打开文件选择器导入。
+/// Android 上 file_selector 已可用，但还没在真机上验证过，暂不开启。
 bool get filePickSupported => !Platform.isAndroid;
+
+/// 用户选中的文件（原始字节）
+class PickedBytes {
+  const PickedBytes({required this.name, required this.bytes});
+  final String name;
+  final Uint8List bytes;
+}
+
+/// 选择要导入的物品表格（Excel 工作簿 / CSV）；取消返回 null
+Future<PickedBytes?> pickItemTableFile() async {
+  if (!filePickSupported) return null;
+  final file = await openFile(acceptedTypeGroups: const [
+    XTypeGroup(
+      label: 'Excel 工作簿',
+      extensions: ['xlsx'],
+      mimeTypes: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+      uniformTypeIdentifiers: ['org.openxmlformats.spreadsheetml.sheet'],
+    ),
+    XTypeGroup(
+      label: 'CSV 表格',
+      extensions: ['csv'],
+      mimeTypes: ['text/csv'],
+      uniformTypeIdentifiers: ['public.comma-separated-values-text'],
+    ),
+  ]);
+  if (file == null) return null;
+  return PickedBytes(name: file.name, bytes: await file.readAsBytes());
+}
 
 /// 打开文件选择器读取文本内容（取消返回 null）
 Future<String?> pickTextFileContent({

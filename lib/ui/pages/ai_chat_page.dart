@@ -9,6 +9,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../models/models.dart';
 import '../../services/dates.dart';
 import '../../services/format.dart';
 import '../../services/glm_chat.dart';
@@ -106,6 +107,8 @@ class _AiChatPageState extends State<AiChatPage> {
         warrantyMonths: quick.warrantyMonths,
         categoryName: quick.categoryName,
         spaceName: quick.spaceName,
+        status: quick.status ?? 'in_use',
+        purchaseChannel: quick.purchaseChannel ?? '',
       );
       setState(() {
         _items.add(_Bubble.user(text));
@@ -133,7 +136,7 @@ class _AiChatPageState extends State<AiChatPage> {
           if (!mounted) return;
           setState(() => _thinkingPreview = thought);
         },
-        onTool: (toolName, createdItem) {
+        onTool: (toolName, createdItem, [previous]) {
           if (!mounted) return;
           setState(() {
             _typewriter.finish();
@@ -141,7 +144,16 @@ class _AiChatPageState extends State<AiChatPage> {
             // 工具轮结束后正文另起新气泡（成功卡片插在中间）
             _streamingIndex = null;
             if (createdItem != null) {
-              _items.add(_Bubble.entry(createdItem.id));
+              _items.add(_Bubble.entry(
+                createdItem.id,
+                // 卖出 / 挂闲鱼改的是已有物品：卡片与撤销都按「改动」处理
+                change: switch (toolName) {
+                  'mark_sold' => 'sold',
+                  'mark_listed' => 'listed',
+                  _ => 'create',
+                },
+                previous: previous,
+              ));
             }
           });
           _scrollToBottom(force: true);
@@ -185,7 +197,13 @@ class _AiChatPageState extends State<AiChatPage> {
   void _undoEntry(_Bubble bubble) {
     final id = bubble.entryId;
     if (id == null) return;
-    store.deleteItem(id);
+    final before = bubble.previous;
+    if (before != null) {
+      // 改动已有物品的卡片：撤销 = 还原改动前的状态，物品本身保留
+      store.updateItem(id, before);
+    } else {
+      store.deleteItem(id);
+    }
     setState(() => bubble.undone = true);
   }
 
@@ -454,6 +472,7 @@ class _AiChatPageState extends State<AiChatPage> {
   Widget _entryCard(_Bubble bubble) {
     final item = bubble.entryId == null ? null : store.getItem(bubble.entryId!);
     final gone = item == null || bubble.undone;
+    final change = bubble.change; // create = 新建；sold / listed = 改了已有物品
     return Align(
       alignment: Alignment.centerLeft,
       child: Container(
@@ -480,22 +499,52 @@ class _AiChatPageState extends State<AiChatPage> {
                 children: [
                   Row(
                     children: [
-                      Icon(Icons.check_circle, size: 17, color: context.gc.primary),
+                      Icon(
+                        switch (change) {
+                          'sold' => Icons.sell_outlined,
+                          'listed' => Icons.storefront_outlined,
+                          _ => Icons.check_circle,
+                        },
+                        size: 17,
+                        color: change == 'listed' ? context.gc.accent : context.gc.primary,
+                      ),
                       const SizedBox(width: 6),
-                      Text('录入成功', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: context.gc.ink)),
+                      Text(_entryTitle(change), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: context.gc.ink)),
                       const Spacer(),
-                      Text(formatDate(item.purchaseDate), style: TextStyle(fontSize: 11.5, color: context.gc.muted)),
+                      Text(
+                        switch (change) {
+                          'sold' => '售出于 ${formatDate(item.disposedAt)}',
+                          'listed' => '闲鱼在售',
+                          _ => item.isWishlist ? '待购' : formatDate(item.purchaseDate),
+                        },
+                        style: TextStyle(fontSize: 11.5, color: context.gc.muted),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 8),
                   Divider(height: 1, thickness: 0.6, color: context.gc.line),
                   const SizedBox(height: 6),
                   _entryRow('名称', item.name),
-                  if (item.price > 0)
-                    _entryRow('价格', '${money(item.price)}${item.quantity > 1 ? ' × ${item.quantity}' : ''}'),
-                  _entryRow('分类', store.getCategory(item.categoryId)?.name ?? '未分类'),
-                  _entryRow('位置', store.spacePathLabel(item.spaceId)),
-                  if (item.warrantyMonths > 0) _entryRow('保修', '${item.warrantyMonths} 个月'),
+                  if (change == 'sold') ...[
+                    if (item.price > 0) _entryRow('购入价格', money(item.price)),
+                    _entryRow('出售日期', formatDate(item.disposedAt)),
+                    _entryRow('售出到账', item.disposalPrice != null ? money(item.disposalPrice!) : '未填写'),
+                  ] else if (change == 'listed') ...[
+                    if (item.price > 0) _entryRow('购入价格', money(item.price)),
+                    _entryRow('在售价格', item.listingPrice != null ? money(item.listingPrice!) : '未填写'),
+                    _entryRow('位置', store.spacePathLabel(item.spaceId)),
+                  ] else ...[
+                    if (item.isWishlist) _entryRow('状态', '待购（还没买）'),
+                    if (item.price > 0)
+                      _entryRow('购入价格', '${money(item.price)}${item.quantity > 1 ? ' × ${item.quantity}' : ''}'),
+                    _entryRow('分类', store.getCategory(item.categoryId)?.name ?? '未分类'),
+                    if (item.typeName.isNotEmpty) _entryRow('类型', item.typeName),
+                    if (item.purchaseChannel.isNotEmpty) _entryRow('渠道', item.purchaseChannel),
+                    _entryRow('位置', store.spacePathLabel(item.spaceId)),
+                    if (item.warrantyMonths > 0) _entryRow('保修', '${item.warrantyMonths} 个月'),
+                    if (item.isOnSale)
+                      _entryRow('闲鱼', '在售${item.listingPrice != null ? ' ${money(item.listingPrice!)}' : ''}'),
+                  ],
                   Row(
                     mainAxisAlignment: MainAxisAlignment.end,
                     children: [
@@ -524,6 +573,12 @@ class _AiChatPageState extends State<AiChatPage> {
     );
   }
 
+  String _entryTitle(String change) => switch (change) {
+        'sold' => '已登记售出',
+        'listed' => '已挂闲鱼',
+        _ => '录入成功',
+      };
+
   Widget _entryRow(String label, String value) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2.5),
@@ -531,7 +586,7 @@ class _AiChatPageState extends State<AiChatPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 42,
+            width: 58, // 放得下「购入价格」四个字
             child: Text(label, style: TextStyle(fontSize: 12.5, color: context.gc.muted)),
           ),
           Expanded(
@@ -592,7 +647,7 @@ class _Bubble {
         isError = false;
   _Bubble.assistant(this.text, {this.isError = false})
       : kind = _BubbleKind.text;
-  _Bubble.entry(this.entryId)
+  _Bubble.entry(this.entryId, {this.previous, this.change = 'create'})
       : kind = _BubbleKind.entry,
         text = '',
         isError = false;
@@ -602,6 +657,12 @@ class _Bubble {
   bool isError;
   String? entryId; // 录入成功卡片关联的物品 id
   bool undone = false;
+
+  /// create = 新建的物品；sold / listed = 卖出、挂闲鱼改了已有物品
+  String change = 'create';
+
+  /// 改动已有物品时为改动前的快照（撤销用）；新建的为 null（撤销 = 删除）
+  Item? previous;
 }
 
 /// 打字机节奏控制器：流式增量按逐字节奏刷出，积压越多释放越快

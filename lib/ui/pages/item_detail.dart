@@ -57,6 +57,16 @@ class _ItemDetailBody extends StatelessWidget {
     final lastDays = store.daysSinceLastUse(item);
     final logs = item.logs.take(8).toList();
     const logLabel = {'use': '记录使用', 'lend': '借出', 'return': '归还'};
+    final typeName = item.typeName.trim();
+
+    // 分类 · 物品类型 · 位置
+    final subtitle = [
+      catName,
+      if (typeName.isNotEmpty) typeName,
+      store.spacePathLabel(item.spaceId),
+    ].join(' · ');
+
+    final hasResaleInfo = item.xianyuListed || item.sold || item.listingPrice != null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -77,7 +87,7 @@ class _ItemDetailBody extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         Text(
-          '$catName · ${store.spacePathLabel(item.spaceId)}',
+          subtitle,
           style: TextStyle(fontSize: 12.5, color: context.gc.muted),
         ),
         const SizedBox(height: 14),
@@ -86,13 +96,50 @@ class _ItemDetailBody extends StatelessWidget {
           runSpacing: 8,
           children: [
             _metaCell(context, '数量', '${item.quantity} 件'),
-            _metaCell(context, '单价 / 总价值', '${money(item.price)} / ${money(item.value)}'),
+            _metaCell(context, '购入价格 / 总价值', '${money(item.price)} / ${money(item.value)}'),
+            if (item.purchaseChannel.isNotEmpty) _metaCell(context, '购入渠道', item.purchaseChannel),
             _metaCell(context, '购入日期', formatDate(item.purchaseDate)),
             _metaCell(context, '保修截止', end != null ? formatDate(end) : '无保修信息'),
             _metaCell(context, '最近使用', lastDays == 0 ? '今天' : '$lastDays 天前'),
             _metaCell(context, '录入时间', formatDate(item.createdAt)),
           ],
         ),
+        if (item.spec.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          const _SectionLabel('配置'),
+          const SizedBox(height: 6),
+          Text(
+            item.spec,
+            style: TextStyle(fontSize: 13, color: context.gc.inkSoft, height: 1.7),
+          ),
+        ],
+        if (item.purpose.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          const _SectionLabel('用处'),
+          const SizedBox(height: 6),
+          Text(
+            item.purpose,
+            style: TextStyle(fontSize: 13, color: context.gc.inkSoft, height: 1.7),
+          ),
+        ],
+        if (hasResaleInfo) ...[
+          const SizedBox(height: 14),
+          const _SectionLabel('闲鱼转卖'),
+          const SizedBox(height: 4),
+          ..._resaleRows(context, item),
+        ],
+        // 非售出的处置（送人 / 回收 / 丢弃）：显示原有处置信息
+        if (item.status == 'discarded' && !item.sold) ...[
+          const SizedBox(height: 14),
+          const _SectionLabel('处置信息'),
+          const SizedBox(height: 4),
+          _infoRow(context, '处置日期', formatDate(item.disposedAt)),
+          _infoRow(
+            context,
+            '残值',
+            item.disposalPrice != null ? money(item.disposalPrice!) : '未填写',
+          ),
+        ],
         if (item.tags.isNotEmpty) ...[
           const SizedBox(height: 14),
           const _SectionLabel('标签'),
@@ -121,6 +168,39 @@ class _ItemDetailBody extends StatelessWidget {
         const SizedBox(height: 8),
       ],
     );
+  }
+
+  /// 闲鱼转卖信息：在售状态 / 在售价格 / 出售日期 / 到账金额 / 相对购入价格的差额
+  List<Widget> _resaleRows(BuildContext context, Item item) {
+    final rows = <Widget>[
+      _infoRow(
+        context,
+        '转卖状态',
+        item.sold ? '已售出' : (item.isOnSale ? '闲鱼在售' : '未在售'),
+      ),
+    ];
+    if (item.listingPrice != null) {
+      rows.add(_infoRow(context, '在售价格', money(item.listingPrice!)));
+    }
+    if (item.sold) {
+      rows.add(_infoRow(context, '出售日期', formatDate(item.disposedAt)));
+      rows.add(_infoRow(
+        context,
+        '售出到账金额',
+        item.disposalPrice != null ? money(item.disposalPrice!) : '未填写',
+      ));
+      final income = item.disposalPrice;
+      if (income != null && item.price > 0) {
+        final diff = income - item.price;
+        final text = diff.abs() < 0.5
+            ? '与购入价格持平'
+            : diff < 0
+                ? '比购入价格低 ${money(-diff)}'
+                : '比购入价格高 ${money(diff)}';
+        rows.add(_infoRow(context, '相对购入价格', text));
+      }
+    }
+    return rows;
   }
 
   Widget _hero(Item item, Color catColor) {
@@ -161,9 +241,30 @@ class _ItemDetailBody extends StatelessWidget {
     );
   }
 
+  Widget _infoRow(BuildContext context, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(label, style: TextStyle(fontSize: 12.5, color: context.gc.muted)),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: TextStyle(fontSize: 13, color: context.gc.inkSoft, height: 1.5),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _logRow(BuildContext context, UsageLog log, String label) {
     final dotColor = switch (log.type) {
-      'lend' => context.gc.blue,
+      'lent' => context.gc.blue,
       'return' => context.gc.amber,
       _ => context.gc.primary,
     };
@@ -195,6 +296,25 @@ class _ItemDetailBody extends StatelessWidget {
   }
 
   List<Widget> _actions(BuildContext context, AppStore store, Item item) {
+    // 待购物品：还没买到，不能记使用 / 借出 / 处理，只能标记「已购入」
+    if (item.isWishlist) {
+      return [
+        FilledButton.icon(
+          onPressed: () {
+            Navigator.pop(context);
+            store.patchItem(item.id, (it) {
+              it.status = 'in_use';
+              it.purchaseDate ??= toISODate();
+            });
+            toast(context, '「${item.name}」已转为在用，可补充购入价格与渠道');
+          },
+          icon: const Icon(Icons.check, size: 14),
+          label: const Text('已购入'),
+        ),
+        _editButton(context, item),
+        _deleteButton(context, store, item),
+      ];
+    }
     return [
       FilledButton.icon(
         onPressed: () {
@@ -222,6 +342,16 @@ class _ItemDetailBody extends StatelessWidget {
           icon: const Icon(Icons.arrow_forward, size: 14),
           label: const Text('标记借出'),
         ),
+      // 闲鱼在售：直接登记售出（填写出售日期与到账金额）
+      if (item.isOnSale)
+        OutlinedButton.icon(
+          onPressed: () {
+            Navigator.pop(context);
+            openDisposeForm(context, item, asSold: true);
+          },
+          icon: const Icon(Icons.sell_outlined, size: 14),
+          label: const Text('登记售出'),
+        ),
       if (item.status != 'discarded')
         OutlinedButton.icon(
           onPressed: () {
@@ -231,34 +361,42 @@ class _ItemDetailBody extends StatelessWidget {
           icon: const Icon(Icons.delete_sweep_outlined, size: 14),
           label: const Text('处理掉'),
         ),
-      OutlinedButton(
-        onPressed: () {
-          Navigator.pop(context);
-          openItemForm(context, item);
-        },
-        child: const Text('编辑'),
-      ),
-      OutlinedButton(
-        style: OutlinedButton.styleFrom(
-          foregroundColor: context.gc.danger,
-          side: BorderSide(color: context.gc.dangerWeak),
-        ),
-        onPressed: () async {
-          final ok = await confirmDialog(
-            context,
-            title: '删除物品',
-            message: '确定删除「${item.name}」吗？相关的使用记录也会一并删除，此操作不可撤销。',
-            confirmText: '删除',
-            danger: true,
-          );
-          if (!ok || !context.mounted) return;
-          Navigator.pop(context);
-          store.deleteItem(item.id);
-          toast(context, '物品已删除');
-        },
-        child: const Text('删除'),
-      ),
+      _editButton(context, item),
+      _deleteButton(context, store, item),
     ];
+  }
+
+  Widget _editButton(BuildContext context, Item item) {
+    return OutlinedButton(
+      onPressed: () {
+        Navigator.pop(context);
+        openItemForm(context, item);
+      },
+      child: const Text('编辑'),
+    );
+  }
+
+  Widget _deleteButton(BuildContext context, AppStore store, Item item) {
+    return OutlinedButton(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: context.gc.danger,
+        side: BorderSide(color: context.gc.dangerWeak),
+      ),
+      onPressed: () async {
+        final ok = await confirmDialog(
+          context,
+          title: '删除物品',
+          message: '确定删除「${item.name}」吗？相关的使用记录也会一并删除，此操作不可撤销。',
+          confirmText: '删除',
+          danger: true,
+        );
+        if (!ok || !context.mounted) return;
+        Navigator.pop(context);
+        store.deleteItem(item.id);
+        toast(context, '物品已删除');
+      },
+      child: const Text('删除'),
+    );
   }
 }
 

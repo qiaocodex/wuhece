@@ -6,6 +6,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:guiwu/models/models.dart';
+import 'package:guiwu/services/dates.dart';
 import 'package:guiwu/services/glm_chat.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -62,12 +63,168 @@ void main() {
       expect(store.items.first.spaceId, 'sp-study');
     });
 
+    test('add_item 新字段：类型 / 配置 / 用处 / 渠道 / 挂闲鱼', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final result = svc.executeTool('add_item', {
+        'name': 'AI录入的键盘',
+        'type_name': '机械键盘',
+        'spec': '87键 青轴',
+        'purpose': '办公打字',
+        'purchase_channel': '京东',
+        'xianyu_listed': true,
+        'listing_price': 200,
+        'price': 399,
+      });
+      expect(result, contains('录入成功'));
+      expect(result, contains('闲鱼在售'));
+      final item = store.items.first;
+      expect(item.typeName, '机械键盘');
+      expect(item.spec, '87键 青轴');
+      expect(item.purpose, '办公打字');
+      expect(item.purchaseChannel, '京东');
+      expect(item.xianyuListed, true);
+      expect(item.listingPrice, 200);
+      expect(item.isOnSale, true);
+      expect(item.sold, false);
+    });
+
+    test('add_item 待购：还没买，不带购入日期，不计入资产', () async {
+      final store = await _freshStore();
+      final valueBefore = store.totalValue();
+      final svc = GlmChatService(apiKey: 'test');
+      final result = svc.executeTool('add_item', {'name': '想买的相机', 'wishlist': true, 'price': 6000});
+      expect(result, contains('待购'));
+      final item = store.items.first;
+      expect(item.isWishlist, isTrue);
+      expect(item.purchaseDate, isNull);
+      expect(store.totalValue(), valueBefore);
+    });
+
+    test('卖出库里已有的物品：名称对得上就改那一件，不重复建档', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final item = store.addItem(name: 'Kindle Paperwhite', categoryId: 'cat-digital', price: 998, spaceId: 'sp-desk');
+      final count = store.items.length;
+      Item? touched;
+      Item? before;
+      // 名称大小写、空格不影响匹配
+      final result = svc.executeTool('add_item', {
+        'name': 'kindle paperwhite',
+        'sold': true,
+        'sold_date': '2026-12-01',
+        'sold_price': 500,
+      }, onToolEvent: (name, it, [prev]) {
+        expect(name, 'mark_sold');
+        touched = it;
+        before = prev;
+      });
+      expect(result, contains('已登记售出'));
+      expect(store.items.length, count);
+      expect(touched?.id, item.id);
+      expect(item.sold, true);
+      expect(item.status, 'discarded');
+      expect(item.disposedAt, '2026-12-01');
+      expect(item.disposalPrice, 500);
+      expect(item.xianyuListed, false);
+      // 回调带改动前快照，页面用它撤销
+      final snapshot = before!;
+      expect(snapshot.id, item.id);
+      expect(snapshot.sold, false);
+      expect(snapshot.status, 'in_use');
+    });
+
+    test('挂闲鱼：改已有物品的在售状态，状态本身不动', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final item = store.addItem(name: '闲置平板', categoryId: 'cat-digital', price: 2000, status: 'idle');
+      final count = store.items.length;
+      Item? before;
+      final result = svc.executeTool('add_item', {
+        'name': '闲置平板',
+        'xianyu_listed': true,
+        'listing_price': 800,
+      }, onToolEvent: (name, it, [prev]) => before = prev);
+      expect(result, contains('已挂闲鱼'));
+      expect(store.items.length, count);
+      expect(item.xianyuListed, true);
+      expect(item.listingPrice, 800);
+      expect(item.status, 'idle');
+      expect(item.sold, false);
+      expect(before?.xianyuListed, false);
+    });
+
+    test('同名物品不止一件时不乱改，提示到详情页操作', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final a = store.addItem(name: '同名保温杯', categoryId: 'cat-kitchen', price: 99);
+      final b = store.addItem(name: '同名保温杯', categoryId: 'cat-kitchen', price: 129);
+      final count = store.items.length;
+      final result = svc.executeTool('add_item', {'name': '同名保温杯', 'sold': true, 'sold_price': 50});
+      expect(result, contains('不止一件'));
+      expect(store.items.length, count);
+      expect(a.sold, false);
+      expect(b.sold, false);
+    });
+
+    test('卖的是库里没有的东西：新建一条已售出记录', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final result = svc.executeTool('add_item', {
+        'name': '没录入过的旧手机',
+        'sold': true,
+        'sold_date': '2026-11-20',
+        'sold_price': 300,
+        'price': 1999,
+        'purchase_date': '2020-06-01',
+      });
+      expect(result, contains('录入成功'));
+      expect(result, contains('已售出'));
+      final item = store.items.first;
+      expect(item.name, '没录入过的旧手机');
+      expect(item.sold, true);
+      expect(item.status, 'discarded');
+      expect(item.disposedAt, '2026-11-20');
+      expect(item.disposalPrice, 300);
+      expect(item.purchaseDate, '2020-06-01');
+      expect(item.price, 1999);
+    });
+
+    test('卖出日期没填或格式不对按今天', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final item = store.addItem(name: '卖出的台灯', categoryId: 'cat-home', price: 100);
+      svc.executeTool('add_item', {'name': '卖出的台灯', 'sold': true, 'sold_date': '昨天'});
+      expect(item.sold, true);
+      expect(item.disposedAt, toISODate());
+    });
+
+    test('query_items：闲鱼在售 / 最近售出 / 购入支出', () async {
+      final store = await _freshStore();
+      final svc = GlmChatService(apiKey: 'test');
+      final item = store.addItem(name: '查询用耳机', categoryId: 'cat-digital', price: 500, xianyuListed: true, listingPrice: 250);
+      expect(svc.executeTool('query_items', {'intent': 'xianyu_listed'}), allOf(contains('闲鱼在售'), contains('查询用耳机')));
+      expect(svc.executeTool('query_items', {'intent': 'sold_recent'}), contains('还没有售出记录'));
+      store.patchItem(item.id, (it) {
+        it.sold = true;
+        it.status = 'discarded';
+        it.disposedAt = '2026-10-01';
+        it.disposalPrice = 200;
+      });
+      final sold = svc.executeTool('query_items', {'intent': 'sold_recent'});
+      expect(sold, allOf(contains('已售出'), contains('查询用耳机'), contains('40%'))); // 200 ÷ 500
+      expect(svc.executeTool('query_items', {'intent': 'spend_summary'}), allOf(contains('本月'), contains('累计')));
+    });
+
     test('query_items count_by_month', () async {
       await _freshStore();
       final svc = GlmChatService(apiKey: 'test');
       final result = svc.executeTool('query_items', {'intent': 'count_by_month'});
       expect(result, contains('录入'));
-      expect(result, contains('2026-11'));
+      // 默认统计当前月份（按运行时的当前月份断言，不写死）
+      final now = DateTime.now();
+      final thisMonth = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+      expect(result, contains(thisMonth));
     });
 
     test('query_items recent_list 与未知类型', () async {
@@ -187,13 +344,16 @@ void main() {
       final store = await _freshStore();
       final svc = GlmChatService(apiKey: 'test');
       Item? created;
-      svc.executeTool('add_item', {'name': '回调测试', 'price': 9.9}, onToolEvent: (name, item) {
+      Item? previous;
+      svc.executeTool('add_item', {'name': '回调测试', 'price': 9.9}, onToolEvent: (name, item, [before]) {
         expect(name, 'add_item');
         created = item;
+        previous = before;
       });
       expect(created, isNotNull);
       expect(created!.name, '回调测试');
       expect(store.items.first.id, created!.id);
+      expect(previous, isNull); // 新建物品没有改动前快照
     });
   });
 

@@ -222,13 +222,18 @@ class StatCard extends StatelessWidget {
           const SizedBox(height: 10),
           Text(label, style: TextStyle(fontSize: 12, color: context.gc.muted)),
           const SizedBox(height: 2),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                value,
-                style: TextStyle(fontSize: 23, fontWeight: FontWeight.w700, color: context.gc.ink, height: 1.15),
-              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                // 金额很大时省略，避免在窄屏卡片里溢出
+                Flexible(
+                  child: Text(
+                    value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 23, fontWeight: FontWeight.w700, color: context.gc.ink, height: 1.15),
+                  ),
+                ),
               if (valueSuffix != null)
                 Padding(
                   padding: const EdgeInsets.only(left: 4, bottom: 2),
